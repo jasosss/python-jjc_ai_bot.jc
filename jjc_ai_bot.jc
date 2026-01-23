@@ -1,0 +1,158 @@
+# =========================
+# 🤖 JJC AI TRADING BOT
+# Single-file FULL AUTO
+# =========================
+
+import ccxt
+import pandas as pd
+import numpy as np
+import time
+import joblib
+import os
+from sklearn.ensemble import RandomForestClassifier
+import ta
+
+# ========= НАСТРОЙКИ =========
+
+BOT_NAME = "JJC AI TRADING BOT"
+
+API_KEY = "PASTE_API_KEY_HERE"
+API_SECRET = "PASTE_API_SECRET_HERE"
+
+EXCHANGE_NAME = "binance"   # binance / bybit
+SYMBOL = "BTC/USDT"
+TIMEFRAME = "5m"
+
+LEVERAGE = 5
+USDT_PER_TRADE = 20
+
+STOP_LOSS = 0.01     # 1%
+TAKE_PROFIT = 0.02   # 2%
+
+AI_BUY = 0.65
+AI_SELL = 0.35
+
+MAX_DRAWDOWN = 0.1
+MAX_TRADES_PER_DAY = 20
+
+MODEL_FILE = "jjc_model.pkl"
+DATASET_FILE = "jjc_dataset.csv"
+
+# =============================
+
+exchange = getattr(ccxt, EXCHANGE_NAME)({
+    "apiKey": API_KEY,
+    "secret": API_SECRET,
+    "enableRateLimit": True,
+    "options": {"defaultType": "future"}
+})
+
+exchange.set_leverage(LEVERAGE, SYMBOL)
+
+balance_start = exchange.fetch_balance()["total"]["USDT"]
+trades_today = 0
+
+# ===== AI =====
+
+def train_model():
+    if not os.path.exists(DATASET_FILE):
+        return None
+
+    df = pd.read_csv(DATASET_FILE)
+    if len(df) < 50:
+        return None
+
+    X = df.iloc[:, :-1]
+    y = df.iloc[:, -1]
+
+    model = RandomForestClassifier(
+        n_estimators=200,
+        max_depth=6,
+        random_state=42
+    )
+    model.fit(X, y)
+    joblib.dump(model, MODEL_FILE)
+    print("[JJC] 🧠 Model trained")
+    return model
+
+def load_model():
+    if os.path.exists(MODEL_FILE):
+        return joblib.load(MODEL_FILE)
+    return None
+
+model = load_model()
+
+# ===== DATA =====
+
+def get_data():
+    ohlcv = exchange.fetch_ohlcv(SYMBOL, TIMEFRAME, limit=200)
+    df = pd.DataFrame(ohlcv, columns=["t","o","h","l","c","v"])
+    return df
+
+def features(df):
+    rsi = ta.momentum.RSIIndicator(df["c"], 14).rsi().iloc[-1]
+    ema_fast = ta.trend.EMAIndicator(df["c"], 50).ema_indicator().iloc[-1]
+    ema_slow = ta.trend.EMAIndicator(df["c"], 200).ema_indicator().iloc[-1]
+    atr = ta.volatility.AverageTrueRange(
+        df["h"], df["l"], df["c"]
+    ).average_true_range().iloc[-1]
+    return [rsi, ema_fast, ema_slow, atr]
+
+def signal(df):
+    if df["c"].iloc[-1] > df["c"].iloc[-2]:
+        return "BUY"
+    elif df["c"].iloc[-1] < df["c"].iloc[-2]:
+        return "SELL"
+    return "HOLD"
+
+# ===== RISK =====
+
+def emergency_stop():
+    balance_now = exchange.fetch_balance()["total"]["USDT"]
+    dd = (balance_start - balance_now) / balance_start
+    if dd >= MAX_DRAWDOWN:
+        print("[JJC] 🛑 EMERGENCY STOP (drawdown)")
+        exit()
+    if trades_today >= MAX_TRADES_PER_DAY:
+        print("[JJC] 🛑 EMERGENCY STOP (trade limit)")
+        exit()
+
+# ===== TRADING =====
+
+def open_long():
+    exchange.create_market_buy_order(SYMBOL, USDT_PER_TRADE)
+    print("[JJC] ✅ LONG opened")
+
+def open_short():
+    exchange.create_market_sell_order(SYMBOL, USDT_PER_TRADE)
+    print("[JJC] 🔻 SHORT opened")
+
+# ===== MAIN LOOP =====
+
+print(f"[JJC] 🚀 {BOT_NAME} STARTED")
+
+while True:
+    try:
+        emergency_stop()
+
+        df = get_data()
+        sig = signal(df)
+        feats = features(df)
+
+        prob = 0.5
+        if model:
+            prob = model.predict_proba([feats])[0][1]
+
+        if sig == "BUY" and prob > AI_BUY:
+            open_long()
+            trades_today += 1
+
+        elif sig == "SELL" and prob < AI_SELL:
+            open_short()
+            trades_today += 1
+
+        time.sleep(60)
+
+    except Exception as e:
+        print("[JJC] ERROR:", e)
+        time.sleep(60)
