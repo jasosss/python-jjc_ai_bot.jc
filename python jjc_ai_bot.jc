@@ -1,0 +1,133 @@
+import ccxt, pandas as pd, time, os
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
+
+# ====== SETTINGS ======
+API_KEY = "PASTE_API_KEY"
+API_SECRET = "PASTE_API_SECRET"
+TG_TOKEN = "PASTE_TELEGRAM_BOT_TOKEN"
+ADMIN_ID = +357 9618 2251   # твой Telegram ID
+
+SYMBOL = "BTC/USDT"
+TF = "5m"
+LEVERAGE = 5
+AMOUNT_USDT = 10
+
+MAX_DD = 0.1
+MAX_TRADES = 10
+
+# ====== GLOBAL ======
+running = False
+trades = 0
+start_balance = 0
+
+# ====== CONNECT ======
+ex = ccxt.binance({
+    "apiKey": API_KEY, "secret": API_SECRET,
+    "enableRateLimit": True,
+    "options": {"defaultType": "future"}
+})
+ex.set_leverage(LEVERAGE, SYMBOL)
+
+def log(msg):
+    print(f"[JJC] {datetime.now().strftime('%H:%M:%S')} - {msg}")
+
+# ====== STRATEGY ======
+def get_df():
+    o = ex.fetch_ohlcv(SYMBOL, TF, limit=100)
+    df = pd.DataFrame(o, columns=["t","o","h","l","c","v"])
+    return df
+
+def rsi(df, n=14):
+    delta = df["c"].diff()
+    gain = delta.where(delta>0, 0).rolling(n).mean()
+    loss = -delta.where(delta<0, 0).rolling(n).mean()
+    rs = gain/loss
+    return 100 - (100/(1+rs))
+
+def signal(df):
+    r = rsi(df).iloc[-1]
+    if r < 30: return "BUY"
+    if r > 70: return "SELL"
+    return "HOLD"
+
+def emergency():
+    global trades
+    bal = ex.fetch_balance()["total"]["USDT"]
+    dd = (start_balance - bal)/start_balance
+    if dd >= MAX_DD or trades >= MAX_TRADES:
+        return False
+    return True
+
+def order(side):
+    global trades
+    ex.create_market_order(SYMBOL, "buy" if side=="BUY" else "sell", AMOUNT_USDT)
+    trades += 1
+    log(f"{side} ORDER")
+
+# ====== TELEGRAM ======
+keyboard = [
+    [InlineKeyboardButton("▶️ Start", callback_data="start")],
+    [InlineKeyboardButton("⏹ Stop", callback_data="stop")],
+    [InlineKeyboardButton("📊 Status", callback_data="status")]
+]
+markup = InlineKeyboardMarkup(keyboard)
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("JJC bot ready", reply_markup=markup)
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global running, start_balance, trades
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id != ADMIN_ID:
+        await query.edit_message_text("🚫 Not allowed")
+        return
+
+    if query.data == "start":
+        running = True
+        start_balance = ex.fetch_balance()["total"]["USDT"]
+        trades = 0
+        await query.edit_message_text("▶️ Started", reply_markup=markup)
+
+    if query.data == "stop":
+        running = False
+        await query.edit_message_text("⏹ Stopped", reply_markup=markup)
+
+    if query.data == "status":
+        bal = ex.fetch_balance()["total"]["USDT"]
+        await query.edit_message_text(
+            f"📊 Status:\nRunning: {running}\nBalance: {bal}\nTrades: {trades}",
+            reply_markup=markup
+        )
+
+def run_telegram():
+    app = ApplicationBuilder().token(TG_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CallbackQueryHandler(button))
+    app.run_polling()
+
+# ====== MAIN LOOP ======
+def bot_loop():
+    global running
+    log("BOT READY")
+    while True:
+        if running:
+            if not emergency():
+                running = False
+                log("EMERGENCY STOP")
+                continue
+
+            df = get_df()
+            s = signal(df)
+            if s in ["BUY","SELL"]:
+                order(s)
+        time.sleep(60)
+
+# ====== RUN ======
+if __name__ == "__main__":
+    from threading import Thread
+    Thread(target=run_telegram).start()
+    bot_loop()
